@@ -1,0 +1,37 @@
+name: Build Yemen Phonebook
+
+on: [push, workflow_dispatch]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Extract project
+        run: unzip -o yemen_phonebook_fixed.zip
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+
+      - name: Build APK
+        working-directory: app
+        env:
+          API_URL: ${{ vars.API_URL }}
+        run: |
+          flutter create --platforms=android --project-name yemen_phonebook .
+          sed -i '/<application/i\    <uses-permission android:name="android.permission.INTERNET" />' android/app/src/main/AndroidManifest.xml
+          sed -i 's/android:label="yemen_phonebook"/android:label="دليل الهاتف اليمني"/' android/app/src/main/AndroidManifest.xml
+          flutter pub get
+          flutter build apk --debug --dart-define=API_URL="${API_URL:-https://example.invalid}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: YemenPhonebook-fixed
+          path: app/build/app/outputs/flutter-apk/app-debug.apk
