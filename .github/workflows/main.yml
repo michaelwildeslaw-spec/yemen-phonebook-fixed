@@ -1,37 +1,52 @@
-name: Build Yemen Phonebook
-
-on: [push, workflow_dispatch]
-
+name: Build Yemen Phonebook Test APK
+on:
+  push:
+    branches: [android-1.0.2-test]
+  workflow_dispatch:
+permissions:
+  contents: read
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
-      - name: Extract project
-        run: unzip -o yemen_phonebook_fixed.zip
-
+      - run: unzip -q YemenPhonebook-android-source.zip
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
-
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
-
       - name: Build APK
         working-directory: app
         env:
-          API_URL: ${{ vars.API_URL }}
+          API_URL: https://yemen-phonebook-fixed.onrender.com
         run: |
-          flutter create --platforms=android --project-name yemen_phonebook .
+          flutter create --no-pub --platforms=android --org com.example --project-name yemen_phonebook .
           sed -i '/<application/i\    <uses-permission android:name="android.permission.INTERNET" />' android/app/src/main/AndroidManifest.xml
           sed -i 's/android:label="yemen_phonebook"/android:label="دليل الهاتف اليمني"/' android/app/src/main/AndroidManifest.xml
+          cp -R launcher-icon/. android/app/src/main/res/
           flutter pub get
-          flutter build apk --debug --dart-define=API_URL="${API_URL:-https://example.invalid}"
-
+          flutter build apk --release --dart-define=API_URL="$API_URL"
+      - name: Verify APK
+        working-directory: app
+        run: |
+          apk=build/app/outputs/flutter-apk/app-release.apk
+          sdk_tools=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
+          "$sdk_tools" verify --print-certs "$apk"
+          "$(dirname "$sdk_tools")/aapt" dump badging "$apk"
+          python3 - <<'PY'
+          from zipfile import ZipFile
+          with ZipFile('build/app/outputs/flutter-apk/app-release.apk') as apk:
+              manifest = apk.read('AndroidManifest.xml')
+          for value in ('com.google.android.gms.ads.MobileAdsInitProvider', 'android.permission.READ_CONTACTS'):
+              if any(value.encode(encoding) in manifest for encoding in ('utf-8', 'utf-16le')):
+                  raise SystemExit('Unexpected manifest entry: ' + value)
+          PY
+          cp "$apk" YemenPhonebook-1.0.2-test.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: YemenPhonebook-fixed
-          path: app/build/app/outputs/flutter-apk/app-debug.apk
+          name: YemenPhonebook-1.0.2-test
+          path: app/YemenPhonebook-1.0.2-test.apk
+          if-no-files-found: error
