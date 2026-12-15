@@ -1,3 +1,4 @@
+import itertools
 import os, re, csv, io, secrets, html, time
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
@@ -77,6 +78,7 @@ def panel():
     esc=lambda x:html.escape(str(x))
     hidden=f'<input type="hidden" name="token" value="{token}">'
     body='<meta charset="utf-8"><main dir="rtl"><h1>إدارة دليل الهاتف اليمني</h1><p>استورد البيانات المصرح بها فقط. السجلات الجديدة مخفية حتى مراجعتها.</p>'
+    body+=BULK_UI
     body+=f'<form action="/admin/import" method="post" enctype="multipart/form-data">{hidden}<input type="file" name="file" accept=".csv" required><button>استيراد</button></form>'
     for i,p,n,s,pub in rows:
         body+=f'<p>{esc(p)} | {esc(n)} | {esc(s)} | {pub}<form method="post" action="/admin/entry">{hidden}<input type="hidden" name="id" value="{i}"><button name="action" value="publish">نشر</button><button name="action" value="hide">إخفاء</button><button name="action" value="delete">حذف</button></form></p>'
@@ -110,3 +112,127 @@ def entry(id:int=Form(...),action:str=Form(...),token:str=Form(...)):
         elif action in ('publish','hide'): c.execute('UPDATE entries SET published=%s WHERE id=%s',(action=='publish',id))
         else: raise HTTPException(400,'Invalid action')
     return RedirectResponse('/admin',303)
+
+BULK_UI = r"""
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+main{max-width:860px;margin:auto;padding:12px;font:16px/1.6 system-ui;color:#172838;overflow-wrap:anywhere}
+#batch{border:1px solid #b5d7d1;padding:16px;border-radius:15px;background:#f3faf8;margin:14px 0}
+#batch h2{font-size:20px;margin:0}input,progress{max-width:100%}progress{width:100%;accent-color:#087664}
+button{padding:7px 13px;margin:4px;border:1px solid #abb;border-radius:8px;background:white;color:#143644}
+#start{background:#066757;color:white;font-weight:bold;padding:12px}button:disabled{opacity:.55}
+</style>
+<section id="batch">
+<h2>استيراد جماعي</h2>
+<p>اختر ملفات ZIP أو CSV معًا. لا حاجة لفك الضغط. اترك الصفحة مفتوحة حتى يكتمل الرفع. السجلات الجديدة مخفية، والتكرارات تُتجاهل.</p>
+<input id="packs" type="file" multiple accept=".csv,.zip">
+<p><button id="start" type="button">بدء الاستيراد أو استئنافه</button>
+<button id="pause" type="button" disabled>توقف بعد الجزء الحالي</button></p>
+<progress id="meter" value="0" max="1"></progress>
+<div role="status" id="feedback">عند الانقطاع أعد اختيار نفس الملفات في هذا المتصفح. يُحفظ تقدم الأجزاء المكتملة فقط.</div>
+</section>
+<script>
+(()=>{
+const el=id=>document.getElementById(id), status=msg=>el('feedback').textContent=msg;
+let stop=false;
+el('pause').onclick=()=>{stop=true;el('pause').disabled=true};
+async function parts(f){
+ if(/\.csv$/i.test(f.name))return [{name:f.name,get:async()=>f}];
+ const tail=new DataView(await f.slice(-65557).arrayBuffer());
+ let e=tail.byteLength-22;
+ while(e>=0&&tail.getUint32(e,true)!==0x06054b50)e--;
+ if(e<0)throw Error('ملف ZIP غير صالح');
+ const size=tail.getUint32(e+12,true),offset=tail.getUint32(e+16,true);
+ if(size>2000000||offset+size>f.size)throw Error('الفهرس غير صالح');
+ const d=new DataView(await f.slice(offset,offset+size).arrayBuffer()),out=[];
+ for(let p=0;p<size;){
+  if(d.getUint32(p,true)!==0x02014b50)throw Error('فهرس تالف');
+  const n=d.getUint16(p+28,true),name=new TextDecoder().decode(new Uint8Array(d.buffer,p+46,n));
+  const method=d.getUint16(p+10,true),len=d.getUint32(p+20,true),raw=d.getUint32(p+24,true),at=d.getUint32(p+42,true);
+  p+=46+n+d.getUint16(p+30,true)+d.getUint16(p+32,true);
+  if(!/\.csv$/i.test(name))continue;
+  if(raw>5000000||len>5500000||![0,8].includes(method))throw Error('جزء غير مدعوم أو أكبر من خمسة ميغابايت');
+  out.push({name,get:async()=>{
+   const h=new DataView(await f.slice(at,at+30).arrayBuffer());
+   const a=at+30+h.getUint16(26,true)+h.getUint16(28,true);
+   let stream=f.slice(a,a+len).stream();
+   if(method===8)stream=stream.pipeThrough(new DecompressionStream('deflate-raw'));
+   const chunks=[];let count=0;
+   for await(const b of stream){count+=b.length;if(count>raw)throw Error('حجم غير صالح');chunks.push(b)}
+   if(count!==raw)throw Error('جزء ناقص');
+   return new Blob(chunks);
+  }});
+ }
+ if(!out.length)throw Error('لا توجد ملفات CSV داخل الأرشيف');
+ return out;
+}
+el('start').onclick=async()=>{
+ const files=Array.from(el('packs').files);
+ if(!files.length)return status('اختر الملفين أولًا');
+ el('packs').disabled=el('start').disabled=true;el('pause').disabled=false;stop=false;
+ let done=0,added=0,skipped=0,last='';
+ try{
+  const jobs=(await Promise.all(files.map(parts))).flat();
+  el('meter').max=jobs.length;el('meter').value=0;
+  for(const item of jobs){
+   if(stop)break;
+   last=item.name;status('الجزء '+(done+1)+' من '+jobs.length+' — '+last+' | أضيف في هذه الجلسة '+added);
+   const file=await item.get();
+   if(!file.size||file.size>5000000)throw Error('حجم الملف غير مناسب');
+   const key='bulk1:'+Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',await file.arrayBuffer()))).join('.');
+   let complete=false;try{complete=localStorage.getItem(key)==='ok'}catch{}
+   if(!complete){
+    const data=new FormData();data.append('token',document.querySelector('input[name=token]').value);
+    data.append('file',file,'batch.csv');
+    const res=await fetch('/admin/batch',{method:'POST',body:data,credentials:'same-origin'});
+    if(!res.ok)throw Error(res.status===403?'حدّث الصفحة وأعد اختيار الملفات':'تعذر الاستيراد، رمز '+res.status);
+    const result=await res.json();
+    if(!Number.isInteger(result.added))throw Error('لم يتأكد حفظ الجزء');
+    added+=result.added;
+    try{localStorage.setItem(key,'ok')}catch{}
+   }else skipped++;
+   el('meter').value=++done;
+  }
+  status((done===jobs.length?'اكتمل الاستيراد':'توقف مؤقتًا')+' — '+done+' من '+jobs.length+'، أجزاء سابقة '+skipped+'، أضيف في هذه الجلسة '+added+' سجلًا مخفيًا. حدّث الصفحة لعرض الأحدث.');
+ }catch(e){status('توقف عند '+last+' بعد '+done+' أجزاء. '+e.message+' . يمكنك استئناف الاستيراد.')}
+ finally{el('packs').disabled=el('start').disabled=false;el('pause').disabled=true}
+};
+})();
+</script>
+"""
+
+@app.post('/admin/batch',dependencies=[Depends(admin)])
+def batch(file:UploadFile=File(...), token:str=Form(...)):
+    csrf(token)
+    raw=file.file.read(5_000_001)
+    if len(raw)>5_000_000:
+        raise HTTPException(413,'File too large')
+    try:
+        reader=csv.DictReader(io.StringIO(raw.decode('utf-8-sig'),newline=''), strict=True)
+        if reader.fieldnames!=['phone','name','source']:
+            raise ValueError()
+        total=added=0
+        with db() as c:
+            while True:
+                phones,names,sources=[],[],[]
+                for row in itertools.islice(reader,4000):
+                    if None in row or None in row.values():
+                        raise ValueError()
+                    phone=normalize(row['phone'])
+                    name,source=row['name'].strip(),row['source'].strip()
+                    if not 0<len(name)<=200 or not 0<len(source)<=500 or '\x00' in name+source:
+                        raise ValueError()
+                    phones.append(phone);names.append(name);sources.append(source)
+                if not phones:
+                    break
+                total+=len(phones)
+                added+=c.execute('''INSERT INTO entries(phone,name,source,published)
+                    SELECT p,n,s,false FROM unnest(%s::text[],%s::text[],%s::text[]) AS r(p,n,s)
+                    ON CONFLICT (phone,name) DO NOTHING''',(phones,names,sources)).rowcount
+            if not total:
+                raise ValueError()
+    except (ValueError,UnicodeError,csv.Error):
+        raise HTTPException(400,'Invalid CSV')
+    tokens[token]=time.monotonic()
+    return {'added':added,'total':total}
+
