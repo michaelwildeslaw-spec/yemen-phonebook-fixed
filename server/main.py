@@ -58,7 +58,7 @@ def form_origin(request:Request):
     if request.headers.get('origin')!='https://'+request.headers.get('host',''):
         raise HTTPException(403,'Open the sign-in page on this site')
 
-_login_headers={'Cache-Control':'no-store','X-Frame-Options':'DENY','Referrer-Policy':'no-referrer',
+_login_headers={'Cache-Control':'no-store','X-Frame-Options':'DENY','Referrer-Policy':'same-origin',
                 'Content-Security-Policy':"default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"}
 def login_page(failed=False):
     return HTMLResponse("""<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8">
@@ -151,7 +151,7 @@ def panel():
     for i,p,n,s,pub in rows:
         body+=f'<p>{esc(p)} | {esc(n)} | {esc(s)} | {pub}<form method="post" action="/admin/entry">{hidden}<input type="hidden" name="id" value="{i}"><button name="action" value="publish">نشر</button><button name="action" value="hide">إخفاء</button><button name="action" value="delete">حذف</button></form></p>'
     body+='<h2>بلاغات الخصوصية والتصحيح</h2>'+''.join(f'<p>{esc(p)}: {esc(r)}</p>' for p,r in reports)+'</main>'
-    return HTMLResponse(body,headers={'Cache-Control':'no-store','X-Frame-Options':'DENY','Referrer-Policy':'no-referrer'})
+    return HTMLResponse(body,headers={'Cache-Control':'no-store','X-Frame-Options':'DENY','Referrer-Policy':'same-origin'})
 tokens={}
 def csrf(token):
     now=time.monotonic()
