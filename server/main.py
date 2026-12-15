@@ -8,7 +8,7 @@ from fastapi import FastAPI, HTTPException, Depends, UploadFile, File, Form, Req
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from fastapi.responses import HTMLResponse, RedirectResponse
 from pydantic import BaseModel, Field
-security = HTTPBasic()
+security = HTTPBasic(auto_error=False)
 limits = defaultdict(deque)
 def db():
     database_url = os.environ.get('DATABASE_URL')
@@ -29,7 +29,7 @@ async def lifespan(_app):
     yield
 
 app = FastAPI(title='Yemen Phonebook', lifespan=lifespan)
-def admin(c: HTTPBasicCredentials=Depends(security)):
+def check_credentials(c: HTTPBasicCredentials):
     if not (secrets.compare_digest(c.username.encode(), b'admin') and secrets.compare_digest(c.password.encode(), os.environ['ADMIN_PASSWORD'].encode())):
         raise HTTPException(401, 'Unauthorized', headers={'WWW-Authenticate':'Basic'})
 def throttle(request: Request):
@@ -39,6 +39,73 @@ def throttle(request: Request):
     while q and now-q[0]>60: q.popleft()
     if len(q)>=20: raise HTTPException(429,'Too many requests')
     q.append(now)
+
+from threading import Lock
+_session_lock=Lock()
+_sessions={}
+_cookie='__Host-directory_session'
+def admin(request:Request,c:HTTPBasicCredentials=Depends(security)):
+    if c is not None:
+        check_credentials(c)
+        return
+    sid=request.cookies.get(_cookie,'')
+    with _session_lock:
+        if _sessions.get(sid,0)>time.monotonic():
+            return
+    raise HTTPException(401,'Unauthorized',headers={'WWW-Authenticate':'Basic'})
+
+def form_origin(request:Request):
+    if request.headers.get('origin')!='https://'+request.headers.get('host',''):
+        raise HTTPException(403,'Open the sign-in page on this site')
+
+_login_headers={'Cache-Control':'no-store','X-Frame-Options':'DENY','Referrer-Policy':'no-referrer',
+                'Content-Security-Policy':"default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"}
+def login_page(failed=False):
+    return HTMLResponse("""<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1"><title>دخول إدارة دليل الهاتف اليمني</title>
+    <style>body{font:17px/1.7 system-ui;background:#eef5f4;color:#143638;margin:0}main{background:white;border-radius:18px;margin:8vh auto;padding:24px;width:min(82%,400px)}h1{font-size:24px}input,button{box-sizing:border-box;width:100%;padding:12px;font:inherit;border:1px solid #91aeac;border-radius:9px;margin:6px 0 16px}button{background:#006354;color:white}small{color:#466}</style>
+    <main><small>دليل الهاتف اليمني</small><h1>دخول الإدارة</h1>"""+
+    ('<p role="alert">لم ينجح تسجيل الدخول. تحقّق من بيانات الإدارة.</p>' if failed else '')+
+    """<form method="post" action="/admin-login"><label for="user">اسم المستخدم</label>
+    <input dir="ltr" id="user" name="username" autocomplete="username" required maxlength="80">
+    <label for="pass">كلمة المرور</label>
+    <input dir="ltr" id="pass" name="password" type="password" autocomplete="current-password" required maxlength="512">
+    <button type="submit">تسجيل الدخول</button></form><small>تنتهي الجلسة بعد ساعتين. سجّل الخروج عند الانتهاء.</small></main></html>""",
+    headers=_login_headers)
+
+@app.get('/admin-login',include_in_schema=False)
+def login():
+    return login_page()
+
+@app.post('/admin-login',include_in_schema=False)
+def enter(request:Request, username:str=Form(...),password:str=Form(...)):
+    form_origin(request)
+    throttle(request)
+    try:
+        check_credentials(HTTPBasicCredentials(username=username,password=password))
+    except HTTPException as error:
+        if error.status_code!=401: raise
+        return login_page(True)
+    now=time.monotonic()
+    sid=secrets.token_urlsafe(32)
+    with _session_lock:
+        for k in list(_sessions):
+            if _sessions[k]<=now:_sessions.pop(k,None)
+        _sessions.pop(request.cookies.get(_cookie,''),None)
+        _sessions[sid]=now+7200
+    resp=RedirectResponse('/admin',303,headers={'Cache-Control':'no-store'})
+    resp.set_cookie(_cookie,sid,max_age=7200,httponly=True,secure=True,samesite='strict',path='/')
+    return resp
+
+@app.post('/admin/logout',include_in_schema=False)
+def logout(request:Request):
+    form_origin(request)
+    with _session_lock:
+        _sessions.pop(request.cookies.get(_cookie,''),None)
+    resp=RedirectResponse('/admin-login',303)
+    resp.delete_cookie(_cookie,path='/',secure=True,httponly=True,samesite='strict')
+    return resp
+
 def normalize(value):
     value=value.translate(str.maketrans('٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹','01234567890123456789'))
     value=re.sub(r'[\s()-]', '', value)
@@ -78,12 +145,13 @@ def panel():
     esc=lambda x:html.escape(str(x))
     hidden=f'<input type="hidden" name="token" value="{token}">'
     body='<meta charset="utf-8"><main dir="rtl"><h1>إدارة دليل الهاتف اليمني</h1><p>استورد البيانات المصرح بها فقط. السجلات الجديدة مخفية حتى مراجعتها.</p>'
+    body+='<form action="/admin/logout" method="post"><button>تسجيل الخروج</button></form>'
     body+=BULK_UI
     body+=f'<form action="/admin/import" method="post" enctype="multipart/form-data">{hidden}<input type="file" name="file" accept=".csv" required><button>استيراد</button></form>'
     for i,p,n,s,pub in rows:
         body+=f'<p>{esc(p)} | {esc(n)} | {esc(s)} | {pub}<form method="post" action="/admin/entry">{hidden}<input type="hidden" name="id" value="{i}"><button name="action" value="publish">نشر</button><button name="action" value="hide">إخفاء</button><button name="action" value="delete">حذف</button></form></p>'
     body+='<h2>بلاغات الخصوصية والتصحيح</h2>'+''.join(f'<p>{esc(p)}: {esc(r)}</p>' for p,r in reports)+'</main>'
-    return body
+    return HTMLResponse(body,headers={'Cache-Control':'no-store','X-Frame-Options':'DENY','Referrer-Policy':'no-referrer'})
 tokens={}
 def csrf(token):
     now=time.monotonic()
