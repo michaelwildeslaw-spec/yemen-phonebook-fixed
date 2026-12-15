@@ -146,11 +146,14 @@ def panel():
     hidden=f'<input type="hidden" name="token" value="{token}">'
     body='<meta charset="utf-8"><main dir="rtl"><h1>إدارة دليل الهاتف اليمني</h1><p>استورد البيانات المصرح بها فقط. السجلات الجديدة مخفية حتى مراجعتها.</p>'
     body+='<form action="/admin/logout" method="post"><button>تسجيل الخروج</button></form>'
-    body+=BULK_UI
+    body+=CONSENT_UI+BULK_UI
     body+=f'<form action="/admin/import" method="post" enctype="multipart/form-data">{hidden}<input type="file" name="file" accept=".csv" required><button>استيراد</button></form>'
     for i,p,n,s,pub in rows:
         body+=f'<p>{esc(p)} | {esc(n)} | {esc(s)} | {pub}<form method="post" action="/admin/entry">{hidden}<input type="hidden" name="id" value="{i}"><button name="action" value="publish">نشر</button><button name="action" value="hide">إخفاء</button><button name="action" value="delete">حذف</button></form></p>'
-    body+='<h2>بلاغات الخصوصية والتصحيح</h2>'+''.join(f'<p>{esc(p)}: {esc(r)}</p>' for p,r in reports)+'</main>'
+    body+='<h2>طلبات الحذف والتصحيح</h2><p>البلاغ يمنع النشر الجماعي. تحقّق من صاحب الطلب قبل إخفاء النتائج. الإخفاء لا يحذف البيانات الأصلية.</p>'
+    for p,r in reports:
+        body+=f'<p>{esc(p)}: {esc(r)}</p><form method="post" action="/admin/hold">{hidden}<input type="hidden" name="phone" value="{esc(p)}"><button>إخفاء جميع نتائج الرقم</button></form>'
+    body+='</main>'
     return HTMLResponse(body,headers={'Cache-Control':'no-store','X-Frame-Options':'DENY','Referrer-Policy':'same-origin'})
 tokens={}
 def csrf(token):
@@ -177,7 +180,13 @@ def entry(id:int=Form(...),action:str=Form(...),token:str=Form(...)):
     csrf(token)
     with db() as c:
         if action=='delete': c.execute('DELETE FROM entries WHERE id=%s',(id,))
-        elif action in ('publish','hide'): c.execute('UPDATE entries SET published=%s WHERE id=%s',(action=='publish',id))
+        elif action=='hide':
+            c.execute("INSERT INTO reports(phone,reason) SELECT phone,'إيقاف النشر بقرار الإدارة' FROM entries WHERE id=%s",(id,))
+            c.execute('UPDATE entries SET published=false WHERE id=%s',(id,))
+        elif action=='publish':
+            c.execute("LOCK TABLE reports IN SHARE MODE")
+            if not c.execute("UPDATE entries e SET published=true WHERE id=%s AND NOT EXISTS(SELECT 1 FROM reports WHERE phone=e.phone)",(id,)).rowcount:
+                raise HTTPException(409,'يوجد بلاغ على الرقم أو السجل غير موجود')
         else: raise HTTPException(400,'Invalid action')
     return RedirectResponse('/admin',303)
 
@@ -303,4 +312,140 @@ def batch(file:UploadFile=File(...), token:str=Form(...)):
         raise HTTPException(400,'Invalid CSV')
     tokens[token]=time.monotonic()
     return {'added':added,'total':total}
+
+import datetime as dt
+import hashlib
+from fastapi.responses import Response
+FIELDS=['phone','name','consent_ref','consent_date','scope']
+CONSENT_UI="""
+<section style="background:#f3f6fa;padding:16px;border-radius:12px">
+<h2>موافقات النشر</h2>
+<p>استعمل فقط موافقات موثقة للبحث العام بالاسم والرقم. كل صف يخص اسمًا ورقمًا معًا. احتفظ بالإثبات خارج الملف، وأدخل مرجعه فقط. لا يتم التحقق من صحة الإثبات تلقائيًا.</p>
+<a href="/admin/consent-template" download>تنزيل قالب CSV فارغ</a>
+<p>التاريخ بصيغة YYYY-MM-DD والنطاق public_lookup. الحد ٥٠٠٠ صف لكل ملف. أي رقم لديه بلاغ أو منع يبقى خارج النشر الجماعي.</p>
+<form id="approval"><input name="file" type="file" accept=".csv" required><button>معاينة المطابقات</button></form>
+<div role="status" id="summary"></div>
+<button type="button" hidden id="confirmConsent">نشر المطابقات المؤهلة فقط</button>
+<script>
+(()=>{
+const f=document.getElementById('approval'), b=document.getElementById('confirmConsent'), out=document.getElementById('summary');
+let ticket='';
+f.onchange=()=>{ticket='';out.textContent='';b.hidden=true};
+async function run(apply){
+ const data=new FormData(f);
+ data.set('token',document.querySelector('input[name=token]').value);
+ if(apply)data.set('ticket',ticket);
+ b.hidden=true;out.textContent='جارٍ التحقق…';
+ for(const e of f.elements)e.disabled=true;
+ try{
+  const r=await fetch('/admin/consents',{method:'POST',body:data});
+  const j=await r.json();
+  if(!r.ok)throw Error(typeof j.detail==='string'?j.detail:'تعذر التحقق');
+  ticket=j.ticket||'';
+  out.textContent=(apply?'نُشر الآن '+j.added:'مؤهل للنشر '+j.eligible)+' | منشور سابقًا '+j.visible+' | محظور '+j.blocked+' | غير مطابق '+j.missing+' | مكرر '+j.duplicates;
+  b.hidden=!ticket;
+ }catch(err){out.textContent='لم يتم تأكيد العملية. '+err.message+' — أعد المعاينة للتحقق.'}
+ finally{for(const e of f.elements)e.disabled=false}
+}
+f.onsubmit=e=>{e.preventDefault();run(false)};
+b.onclick=()=>{if(ticket&&confirm('هل تحققت من المراجع ومن إذن أصحاب السجلات بإظهار الاسم والرقم لمستخدمي التطبيق؟'))run(true)};
+})();
+</script></section>
+"""
+
+@app.get('/admin/consent-template',dependencies=[Depends(admin)])
+def template():
+    return Response(('\ufeff'+','.join(FIELDS)+'\r\n').encode(),media_type='text/csv',
+                    headers={'Content-Disposition':'attachment; filename=consents.csv'})
+
+def read_consent(raw):
+    if len(raw)>2_000_000:raise HTTPException(413,'حجم الملف أكبر من ٢ ميغابايت')
+    result={}
+    total=0
+    try:
+        reader=csv.DictReader(io.StringIO(raw.decode('utf-8-sig'),newline=''),strict=True)
+        if reader.fieldnames!=FIELDS:raise HTTPException(400,'استخدم عناوين القالب بالترتيب نفسه')
+        today=dt.datetime.now(dt.timezone.utc).date()
+        for row in reader:
+            total+=1
+            if total>5000:raise HTTPException(400,'الحد ٥٠٠٠ صف')
+            if None in row or None in row.values():raise ValueError
+            phone,name,ref,date,scope=[row[k].strip() for k in FIELDS]
+            phone=normalize(phone)
+            if not name or len(name)>200 or not re.fullmatch(r'[\w./:-]{1,120}',ref) or scope!='public_lookup':raise ValueError
+            if not re.fullmatch(r'\d{4}-\d{2}-\d{2}',date) or dt.date.fromisoformat(date)>today:raise ValueError
+            if any(ord(x)<32 for x in name):raise ValueError
+            if (phone,name) in result and result[phone,name]!=(ref,date):raise ValueError
+            result[phone,name]=(ref,date)
+    except (UnicodeError,csv.Error,ValueError):
+        raise HTTPException(400,'بيانات غير صالحة قرب السطر '+str(total+1))
+    if not result:raise HTTPException(400,'القالب فارغ')
+    return result,total-len(result)
+
+MATCH_SQL="""SELECT i.p,i.n,e.id,e.published,EXISTS(SELECT 1 FROM reports r WHERE r.phone=i.p)
+ FROM unnest(%s::text[],%s::text[]) AS i(p,n)
+ LEFT JOIN LATERAL (SELECT id,published FROM entries
+ WHERE phone=i.p AND name=i.n LIMIT 1) e ON true"""
+def classify(rows):
+    counts=dict(blocked=0,visible=0,missing=0)
+    eligible={}
+    for p,n,i,pub,blocked in rows:
+        if blocked:counts['blocked']+=1
+        elif i is None:counts['missing']+=1
+        elif pub:counts['visible']+=1
+        else:eligible[i]=(p,n)
+    return counts,eligible
+
+_previews={}
+_preview_lock=Lock()
+@app.post('/admin/consents',dependencies=[Depends(admin)])
+def consents(file:UploadFile=File(...),token:str=Form(...),ticket:str=Form('')):
+    csrf(token)
+    raw=file.file.read(2_000_001)
+    items,dupes=read_consent(raw)
+    signature=hashlib.sha256(raw).digest()
+    now=time.monotonic()
+    with _preview_lock:
+        for k in list(_previews):
+            if _previews[k][0]<now:_previews.pop(k,None)
+        saved=_previews.pop(ticket,None) if ticket else None
+    if ticket and (not saved or saved[1:3]!=(token,signature)):
+        raise HTTPException(409,'انتهت المعاينة أو تغير الملف')
+    with db() as c:
+        c.execute("SET LOCAL lock_timeout = '3s'")
+        if ticket:c.execute("LOCK TABLE reports IN SHARE MODE")
+        rows=c.execute(MATCH_SQL,([p for p,n in items],[n for p,n in items])).fetchall()
+        counts,selected=classify(rows)
+        counts.update(duplicates=dupes,eligible=len(selected),added=0)
+        if not ticket:
+            if selected:
+                key=secrets.token_urlsafe(32)
+                with _preview_lock:
+                    if len(_previews)>=32: _previews.pop(next(iter(_previews)))
+                    _previews[key]=(now+600,token,signature,selected)
+                counts['ticket']=key
+            return counts
+        if saved[3]!=selected:raise HTTPException(409,'تغيرت المطابقات. أعد المعاينة')
+        c.execute("""CREATE TABLE IF NOT EXISTS directory_consent_audit(
+        entry_id bigint NOT NULL, evidence_ref text NOT NULL, granted_on date NOT NULL,
+        scope text NOT NULL, applied_at timestamptz NOT NULL DEFAULT now())""")
+        ids=list(selected)
+        result=c.execute("""UPDATE entries SET published=true WHERE id=ANY(%s::bigint[])
+                          AND NOT published RETURNING id,phone,name""",(ids,)).fetchall()
+        if {i:(p,n) for i,p,n in result}!=selected:raise HTTPException(409,'تغيرت النتائج، أعد المعاينة')
+        c.execute("""INSERT INTO directory_consent_audit(entry_id,evidence_ref,granted_on,scope)
+        SELECT i,r,d::date,'public_lookup' FROM unnest(%s::bigint[],%s::text[],%s::text[]) AS a(i,r,d)""",
+        (ids,[items[selected[i]][0] for i in ids],[items[selected[i]][1] for i in ids]))
+        counts['added']=len(result)
+    return counts
+
+@app.post('/admin/hold',dependencies=[Depends(admin)])
+def hold(request:Request,token:str=Form(...),phone:str=Form(...)):
+    csrf(token)
+    form_origin(request)
+    p=normalize(phone)
+    with db() as c:
+        if not c.execute('SELECT 1 FROM reports WHERE phone=%s LIMIT 1',(p,)).fetchone():raise HTTPException(404,'لا يوجد بلاغ')
+        c.execute('UPDATE entries SET published=false WHERE phone=%s AND published',(p,))
+    return RedirectResponse('/admin',303)
 
