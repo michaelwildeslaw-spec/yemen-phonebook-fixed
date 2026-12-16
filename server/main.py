@@ -323,13 +323,14 @@ CONSENT_UI="""
 <p>استعمل فقط موافقات موثقة للبحث العام بالاسم والرقم. كل صف يخص اسمًا ورقمًا معًا. احتفظ بالإثبات خارج الملف، وأدخل مرجعه فقط. لا يتم التحقق من صحة الإثبات تلقائيًا.</p>
 <a href="/admin/consent-template" download>تنزيل قالب CSV فارغ</a>
 <p>التاريخ بصيغة YYYY-MM-DD والنطاق public_lookup. الحد ٥٠٠٠ صف لكل ملف. أي رقم لديه بلاغ أو منع يبقى خارج النشر الجماعي.</p>
-<form id="approval"><input name="file" type="file" accept=".csv" required><button>معاينة المطابقات</button></form>
+<form id="approval"><label>المصدر: <select name="source" id="consentSource"><option value="">جميع المصادر</option></select></label><input name="file" type="file" accept=".csv" required><button>معاينة المطابقات</button></form>
 <div role="status" id="summary"></div>
 <button type="button" hidden id="confirmConsent">نشر المطابقات المؤهلة فقط</button>
 <script>
 (()=>{
 const f=document.getElementById('approval'), b=document.getElementById('confirmConsent'), out=document.getElementById('summary');
 let ticket='';
+fetch('/admin/consent-sources').then(r=>r.json()).then(j=>{const sel=document.getElementById('consentSource');for(const source of j.sources){const o=new Option(source,source);sel.add(o)}sel.value=new URLSearchParams(location.search).get('source')||'';}).catch(()=>{});
 f.onchange=()=>{ticket='';out.textContent='';b.hidden=true};
 async function run(apply){
  const data=new FormData(f);
@@ -399,11 +400,11 @@ def classify(rows):
 _previews={}
 _preview_lock=Lock()
 @app.post('/admin/consents',dependencies=[Depends(admin)])
-def consents(file:UploadFile=File(...),token:str=Form(...),ticket:str=Form('')):
+def consents(file:UploadFile=File(...),token:str=Form(...),ticket:str=Form(''),source:str=Form('')):
     csrf(token)
     raw=file.file.read(2_000_001)
     items,dupes=read_consent(raw)
-    signature=hashlib.sha256(raw).digest()
+    signature=hashlib.sha256(raw+b'\x00'+source.encode()).digest()
     now=time.monotonic()
     with _preview_lock:
         for k in list(_previews):
@@ -414,7 +415,9 @@ def consents(file:UploadFile=File(...),token:str=Form(...),ticket:str=Form('')):
     with db() as c:
         c.execute("SET LOCAL lock_timeout = '3s'")
         if ticket:c.execute("LOCK TABLE reports IN SHARE MODE")
-        rows=c.execute(MATCH_SQL,([p for p,n in items],[n for p,n in items])).fetchall()
+        sql= MATCH_SQL.replace('AND name=i.n LIMIT 1','AND name=i.n AND source=%s LIMIT 1') if source else MATCH_SQL
+        params=([p for p,n in items],[n for p,n in items])
+        rows=c.execute(sql,params+(source,) if source else params).fetchall()
         counts,selected=classify(rows)
         counts.update(duplicates=dupes,eligible=len(selected),added=0)
         if not ticket:
@@ -474,6 +477,7 @@ def manage_sources():
         s = html.escape(str(source), quote=True)
         body += f"""
         <hr><h2>{s}</h2>
+        <p><a href="/admin?source={html.escape(__import__(\'urllib.parse\',fromlist=[\'quote\']).quote(str(source),safe=\'\'),quote=True)}#approval">معاينة ونشر السجلات ذات الموافقات</a></p>
         <p>الإجمالي: {total}</p>
         <p>المنشور: {visible}</p>
         <p>المخفي: {total-visible}</p>
@@ -499,3 +503,10 @@ def source_hide(request: Request,
             WHERE source=%s
         """, (source,))
     return RedirectResponse('/admin/sources', 303)
+
+
+@app.get('/admin/consent-sources', dependencies=[Depends(admin)])
+def consent_sources():
+    with db() as c:
+        rows=c.execute('SELECT DISTINCT source FROM entries ORDER BY source').fetchall()
+    return {'sources':[row[0] for row in rows]}
