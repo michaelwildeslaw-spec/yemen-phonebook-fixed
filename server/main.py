@@ -136,17 +136,19 @@ def report(r:Report):
     with db() as c: c.execute('INSERT INTO reports(phone,reason) VALUES(%s,%s)',(normalize(r.phone),r.reason))
     return {'ok':True}
 @app.get('/admin',response_class=HTMLResponse,dependencies=[Depends(admin)])
-def panel():
+def panel(source: str = ''):
     with db() as c:
         rows=c.execute('SELECT id,phone,name,source,published FROM entries ORDER BY id DESC LIMIT 100').fetchall()
         reports=c.execute('SELECT phone,reason FROM reports ORDER BY id DESC LIMIT 100').fetchall()
+        sources=c.execute('SELECT DISTINCT source FROM entries ORDER BY source').fetchall()
     token=secrets.token_urlsafe(32)
     tokens[token]=time.monotonic()
     esc=lambda x:html.escape(str(x))
     hidden=f'<input type="hidden" name="token" value="{token}">'
     body='<meta charset="utf-8"><main dir="rtl"><h1>إدارة دليل الهاتف اليمني</h1><p>استورد البيانات المصرح بها فقط. السجلات الجديدة مخفية حتى مراجعتها.</p>'
     body+='<form action="/admin/logout" method="post"><button>تسجيل الخروج</button></form>'
-    body+=CONSENT_UI+BULK_UI
+    options=''.join('<option value="'+html.escape(str(row[0]),quote=True)+'"'+(' selected' if row[0]==source else '')+'>'+html.escape(str(row[0]))+'</option>' for row in sources if row[0])
+    body+=CONSENT_UI.replace('<!--SOURCE_OPTIONS-->',options)+BULK_UI
     body+=f'<form action="/admin/import" method="post" enctype="multipart/form-data">{hidden}<input type="file" name="file" accept=".csv" required><button>استيراد</button></form>'
     for i,p,n,s,pub in rows:
         body+=f'<p>{esc(p)} | {esc(n)} | {esc(s)} | {pub}<form method="post" action="/admin/entry">{hidden}<input type="hidden" name="id" value="{i}"><button name="action" value="publish">نشر</button><button name="action" value="hide">إخفاء</button><button name="action" value="delete">حذف</button></form></p>'
@@ -323,14 +325,13 @@ CONSENT_UI="""
 <p>استعمل فقط موافقات موثقة للبحث العام بالاسم والرقم. كل صف يخص اسمًا ورقمًا معًا. احتفظ بالإثبات خارج الملف، وأدخل مرجعه فقط. لا يتم التحقق من صحة الإثبات تلقائيًا.</p>
 <a href="/admin/consent-template" download>تنزيل قالب CSV فارغ</a>
 <p>التاريخ بصيغة YYYY-MM-DD والنطاق public_lookup. الحد ٥٠٠٠ صف لكل ملف. أي رقم لديه بلاغ أو منع يبقى خارج النشر الجماعي.</p>
-<form id="approval"><label>المصدر: <select name="source" id="consentSource"><option value="">جميع المصادر</option></select></label><input name="file" type="file" accept=".csv" required><button>معاينة المطابقات</button></form>
+<form id="approval"><label>المصدر: <select name="source" id="consentSource"><option value="">جميع المصادر</option><!--SOURCE_OPTIONS--></select></label><input name="file" type="file" accept=".csv" required><button>معاينة المطابقات</button></form>
 <div role="status" id="summary"></div>
 <button type="button" hidden id="confirmConsent">نشر المطابقات المؤهلة فقط</button>
 <script>
 (()=>{
 const f=document.getElementById('approval'), b=document.getElementById('confirmConsent'), out=document.getElementById('summary');
 let ticket='';
-fetch('/admin/consent-sources').then(r=>r.json()).then(j=>{const sel=document.getElementById('consentSource');for(const source of j.sources){const o=new Option(source,source);sel.add(o)}sel.value=new URLSearchParams(location.search).get('source')||'';}).catch(()=>{});
 f.onchange=()=>{ticket='';out.textContent='';b.hidden=true};
 async function run(apply){
  const data=new FormData(f);
