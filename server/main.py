@@ -449,3 +449,53 @@ def hold(request:Request,token:str=Form(...),phone:str=Form(...)):
         c.execute('UPDATE entries SET published=false WHERE phone=%s AND published',(p,))
     return RedirectResponse('/admin',303)
 
+CONSENT_UI += """
+<p><a href="/admin/sources">إدارة قواعد البيانات</a></p>
+"""
+
+@app.get('/admin/sources', dependencies=[Depends(admin)])
+def manage_sources():
+    with db() as c:
+        rows = c.execute("""
+            SELECT source, COUNT(*),
+            COUNT(*) FILTER (WHERE published)
+            FROM entries
+            GROUP BY source
+            ORDER BY source
+        """).fetchall()
+
+    token = secrets.token_urlsafe(32)
+    tokens[token] = time.monotonic()
+    body = '<meta charset="utf-8"><main dir="rtl">'
+    body += '<h1>إدارة قواعد البيانات</h1>'
+    body += '<a href="/admin">العودة للإدارة وموافقات النشر</a>'
+
+    for source, total, visible in rows:
+        s = html.escape(str(source), quote=True)
+        body += f"""
+        <hr><h2>{s}</h2>
+        <p>الإجمالي: {total}</p>
+        <p>المنشور: {visible}</p>
+        <p>المخفي: {total-visible}</p>
+        <form method="post" action="/admin/source-hide">
+        <input type="hidden" name="source" value="{s}">
+        <input type="hidden" name="token" value="{token}">
+        <button>إخفاء جميع سجلات المصدر</button>
+        </form>
+        """
+
+    return HTMLResponse(body + '</main>',
+        headers={'Cache-Control':'no-store'})
+
+@app.post('/admin/source-hide', dependencies=[Depends(admin)])
+def source_hide(request: Request,
+                source: str = Form(...),
+                token: str = Form(...)):
+    csrf(token)
+    form_origin(request)
+    with db() as c:
+        c.execute("""
+            UPDATE entries SET published=false
+            WHERE source=%s
+        """, (source,))
+    return RedirectResponse('/admin/sources', 303)
