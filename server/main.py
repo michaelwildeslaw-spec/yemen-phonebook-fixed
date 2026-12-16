@@ -474,10 +474,12 @@ def manage_sources():
     body += '<a href="/admin">العودة للإدارة وموافقات النشر</a>'
 
     for source, total, visible in rows:
+        from urllib.parse import quote
+        source_url = html.escape(quote(str(source), safe=""), quote=True)
         s = html.escape(str(source), quote=True)
         body += f"""
         <hr><h2>{s}</h2>
-        <p><a href="/admin?source={html.escape(__import__(\'urllib.parse\',fromlist=[\'quote\']).quote(str(source),safe=\'\'),quote=True)}#approval">معاينة ونشر السجلات ذات الموافقات</a></p>
+        <p><a href="/admin?source={source_url}#approval">معاينة ونشر السجلات ذات الموافقات</a></p>
         <p>الإجمالي: {total}</p>
         <p>المنشور: {visible}</p>
         <p>المخفي: {total-visible}</p>
