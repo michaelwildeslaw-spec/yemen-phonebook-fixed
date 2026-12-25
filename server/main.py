@@ -118,9 +118,67 @@ def normalize(value):
 def health():
     with db() as c: c.execute('SELECT 1')
     return {'ok':True}
+
+# Synthetic-only demo catalog. All values are constructed from counters.
+# It intentionally contains no real phone number, original CSV row, or personal name.
+DEMO_RECORDS = 4_166_729
+DEMO_GROUP_SIZE = 12
+DEMO_GROUPS, DEMO_EXTRA = divmod(DEMO_RECORDS, DEMO_GROUP_SIZE)
+DEMO_SAMPLE = "DEMO-000001"
+
+def demo_record(group, row):
+    serial = (group - 1) * DEMO_GROUP_SIZE + min(group - 1, DEMO_EXTRA) + row
+    return {
+        "phone": f"DEMO-{group:06d}",
+        "name": f"اسم تجريبي {serial:07d}",
+        "is_demo": True,
+        "source": "بيانات تجريبية غير حقيقية",
+    }
+
+def demo_search(q):
+    """Return None for ordinary queries; an array for explicit demo queries."""
+    q = q.strip().translate(str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789"))
+    if q.casefold() == "demo" or q == "تجريبي" or q == "اسم تجريبي":
+        q = DEMO_SAMPLE
+    match = re.fullmatch(r"DEMO-(\d{6})", q, re.IGNORECASE | re.ASCII)
+    if match:
+        group = int(match.group(1))
+        if not 1 <= group <= DEMO_GROUPS:
+            return []
+        size = DEMO_GROUP_SIZE + int(group <= DEMO_EXTRA)
+        return [demo_record(group, row) for row in range(1, size + 1)]
+    match = re.fullmatch(r"اسم تجريبي\s+(\d{7})", q, re.ASCII)
+    if match:
+        serial = int(match.group(1))
+        if not 1 <= serial <= DEMO_RECORDS:
+            return []
+        extra_rows = DEMO_EXTRA * (DEMO_GROUP_SIZE + 1)
+        if serial <= extra_rows:
+            group, offset = divmod(serial - 1, DEMO_GROUP_SIZE + 1)
+            group += 1
+        else:
+            group, offset = divmod(serial - extra_rows - 1, DEMO_GROUP_SIZE)
+            group += DEMO_EXTRA + 1
+        return [demo_record(group, offset + 1)]
+    return None
+
+@app.get('/demo-info', dependencies=[Depends(throttle)])
+def demo_info():
+    return {
+        "is_demo": True,
+        "label": "بيانات تجريبية غير حقيقية؛ المعرّفات غير قابلة للاتصال",
+        "records": DEMO_RECORDS,
+        "identifiers": DEMO_GROUPS,
+        "names_per_identifier": "12–13",
+        "example_query": DEMO_SAMPLE,
+    }
+
 @app.get('/search', dependencies=[Depends(throttle)])
 def search(q: str):
     q=q.strip()
+    sample = demo_search(q)
+    if sample is not None:
+        return sample
     with db() as c:
         if re.match(r'^[+\d]',q):
             rows=c.execute('SELECT phone,name FROM entries WHERE published AND phone=%s LIMIT 10',(normalize(q),)).fetchall()
@@ -147,6 +205,7 @@ def panel(source: str = ''):
     hidden=f'<input type="hidden" name="token" value="{token}">'
     body='<meta charset="utf-8"><main dir="rtl"><h1>إدارة دليل الهاتف اليمني</h1><p>استورد البيانات المصرح بها فقط. السجلات الجديدة مخفية حتى مراجعتها.</p>'
     body+='<form action="/admin/logout" method="post"><button>تسجيل الخروج</button></form>'
+    body+='<section><h2>دليل تجريبي مستقل</h2><p>4,166,729 سجلًا افتراضيًا، 347,227 معرّفًا غير قابل للاتصال. لا يتضمن أسماء أو أرقامًا حقيقية ولا يغيّر سجلات المشتركين.</p><p><a href="/search?q=DEMO-000001">اختبار نتائج تجريبية</a> | <a href="/demo-info">إحصاءات الدليل التجريبي</a></p></section>'
     options=''.join('<option value="'+html.escape(str(row[0]),quote=True)+'"'+(' selected' if row[0]==source else '')+'>'+html.escape(str(row[0]))+'</option>' for row in sources if row[0])
     body+=CONSENT_UI.replace('<!--SOURCE_OPTIONS-->',options)+BULK_UI
     body+=f'<form action="/admin/import" method="post" enctype="multipart/form-data">{hidden}<input type="file" name="file" accept=".csv" required><button>استيراد</button></form>'
